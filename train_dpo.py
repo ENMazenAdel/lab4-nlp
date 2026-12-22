@@ -34,9 +34,12 @@ from config import (
     build_lora_config,
     detect_precision_config,
     filter_kwargs_for_callable,
+    find_latest_checkpoint,
     format_beta_tag,
     get_torch_compute_dtype,
+    is_stage_completed,
     set_global_seed,
+    sync_artifact_path,
 )
 from data import load_dpo_datasets, load_qwen_tokenizer
 
@@ -68,10 +71,28 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=None, help="DPO training epochs (default: 3).")
     parser.add_argument("--lr", type=float, default=None, help="DPO learning rate (default: 1e-5).")
     parser.add_argument("--seed", type=int, default=None, help="Random seed (default: 42).")
-    parser.add_argument("--output-root", type=str, default=None, help="Root output directory (default: outputs).")
+    parser.add_argument(
+        "--output-dir",
+        "--output-root",
+        dest="output_dir",
+        type=str,
+        default=None,
+        help="Root output directory (default: outputs).",
+    )
+    parser.add_argument(
+        "--sync-dir",
+        type=str,
+        default=None,
+        help="Optional persistent sync directory (e.g., Google Drive path) mirrored after each beta completes.",
+    )
     parser.add_argument("--wandb-project", type=str, default=None, help="W&B project name.")
     parser.add_argument("--wandb-entity", type=str, default=None, help="W&B entity/team.")
     parser.add_argument("--no-wandb", action="store_true", help="Disable W&B logging.")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-run beta values even if completed adapter & metadata already exist.",
+    )
     parser.add_argument(
         "--allow-smaller-dpo",
         action="store_true",
@@ -123,10 +144,15 @@ def resolve_sft_checkpoint(cfg: Lab4Config, explicit_path: Optional[str]) -> Pat
     )
 
 
-def _init_dpo_wandb(cfg: Lab4Config, beta: float, dry_run: bool, dataset_meta: Dict[str, Any]) -> Optional[str]:
+def _init_dpo_wandb(
+    cfg: Lab4Config,
+    beta: float,
+    dry_run: bool,
+    dataset_meta: Dict[str, Any],
+) -> Dict[str, Optional[str]]:
     if not cfg.wandb.enabled:
         os.environ["WANDB_DISABLED"] = "true"
-        return None
+        return {"id": None, "url": None}
 
     import wandb
 
@@ -154,7 +180,10 @@ def _init_dpo_wandb(cfg: Lab4Config, beta: float, dry_run: bool, dataset_meta: D
         },
         reinit=True,
     )
-    return run.id if run is not None else None
+    return {
+        "id": run.id if run is not None else None,
+        "url": getattr(run, "url", None) if run is not None else None,
+    }
 
 
 def _extract_last_dpo_metrics(log_history: List[Dict[str, Any]]) -> Dict[str, float]:
@@ -190,8 +219,9 @@ def train_single_beta(
     dry_run: bool = False,
     dry_run_steps: int = 4,
     merge_dpo: bool = False,
+    force: bool = False,
 ) -> Dict[str, Any]:
-    """Run one controlled DPO alignment experiment for a single beta value."""
+    """Run one controlled DPO alignment experiment for a single beta with resume & persistent sync."""
     import torch
     from peft import PeftModel, prepare_model_for_kbit_training
     from transformers import AutoModelForCausalLM
@@ -202,13 +232,27 @@ def train_single_beta(
 
     beta_dir = cfg.dpo_beta_dir(beta)
     adapter_dir = cfg.dpo_beta_adapter_dir(beta)
+    meta_path = beta_dir / "dpo_metadata.json"
+
+    # Per-beta skip/resume logic so completed betas are never lost or redundantly recomputed
+    required = [adapter_dir / "adapter_config.json"]
+    if merge_dpo:
+        required.append(beta_dir / "merged" / "config.json")
+    if not force and is_stage_completed(meta_path, required_paths=required, dry_run=dry_run):
+        print(
+            f"[Part II — DPO] beta={beta:g} already completed at {beta_dir}; "
+            f"skipping (use --force to retrain)."
+        )
+        sync_artifact_path(beta_dir, cfg.output_dir, cfg.sync_dir)
+        return json.loads(meta_path.read_text(encoding="utf-8"))
+
     beta_dir.mkdir(parents=True, exist_ok=True)
     adapter_dir.mkdir(parents=True, exist_ok=True)
 
     print("\n" + "=" * 72)
     print(
         f"[Part II — DPO] Starting beta={beta:g} | SFT init: {sft_model_dir} | "
-        f"Precision: {dtype_name} | Dry-run: {dry_run}"
+        f"ref_model=None (implicit frozen SFT via PEFT) | Precision: {dtype_name} | Dry-run: {dry_run}"
     )
     print("=" * 72)
 
@@ -237,7 +281,7 @@ def train_single_beta(
     lora_config = build_lora_config(cfg)
 
     # 2. Initialize W&B run for this beta value
-    wandb_run_id = _init_dpo_wandb(cfg, beta=beta, dry_run=dry_run, dataset_meta=dataset_meta)
+    wandb_info = _init_dpo_wandb(cfg, beta=beta, dry_run=dry_run, dataset_meta=dataset_meta)
 
     # 3. Build DPOConfig (version-safe across TRL 0.12–0.25+)
     run_name = f"dpo-qwen2-1.5b-beta-{beta:g}" + ("-dryrun" if dry_run else "")
@@ -297,8 +341,11 @@ def train_single_beta(
     )
     trainer = DPOTrainer(**trainer_kwargs)
 
-    # 4. Train & Evaluate
-    train_result = trainer.train()
+    # 4. Train (resuming from intermediate checkpoint if disconnected mid-run) & Evaluate
+    latest_ckpt = None if (force or dry_run) else find_latest_checkpoint(beta_dir / "checkpoints")
+    if latest_ckpt is not None:
+        print(f"[Part II — beta={beta:g}] Resuming from intermediate checkpoint: {latest_ckpt}")
+    train_result = trainer.train(resume_from_checkpoint=str(latest_ckpt) if latest_ckpt else None)
     eval_metrics = trainer.evaluate() if len(eval_ds) > 0 else {}
 
     # 5. Save DPO Adapter, Tokenizer & Training Logs
@@ -354,6 +401,7 @@ def train_single_beta(
             torch.cuda.empty_cache()
 
     run_meta = {
+        "status": "completed",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "stage": "part2_dpo_qlora",
         "beta": beta,
@@ -366,11 +414,15 @@ def train_single_beta(
         "final_train_loss": float(train_result.training_loss),
         "eval_metrics": eval_metrics,
         "last_logged_metrics": last_metrics,
-        "wandb_run_id": wandb_run_id,
+        "wandb_run_id": wandb_info["id"],
+        "wandb_run_url": wandb_info["url"],
         "dataset_meta": dataset_meta,
     }
-    with open(beta_dir / "dpo_metadata.json", "w", encoding="utf-8") as f:
+    with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(run_meta, f, indent=2)
+
+    # Immediately persist completed beta artifacts to sync_dir (if configured)
+    sync_artifact_path(beta_dir, cfg.output_dir, cfg.sync_dir)
 
     print(
         f"[Part II — beta={beta:g} Complete] Train loss: {train_result.training_loss:.4f} | "
@@ -388,8 +440,9 @@ def run_dpo_sweep(
     dry_run_steps: int = 4,
     allow_smaller_dpo: bool = False,
     merge_dpo: bool = False,
+    force: bool = False,
 ) -> Dict[str, Any]:
-    """Execute the full DPO beta sweep across all configured beta values."""
+    """Execute the full DPO beta sweep with per-beta incremental saving and sync."""
     cfg.validate(dry_run=dry_run or allow_smaller_dpo)
     set_global_seed(cfg.seed)
     cfg.dpo_dir.mkdir(parents=True, exist_ok=True)
@@ -404,6 +457,7 @@ def run_dpo_sweep(
         allow_smaller=allow_smaller_dpo,
     )
 
+    summary_path = cfg.dpo_dir / "sweep_summary.json"
     results: List[Dict[str, Any]] = []
     for beta in cfg.dpo.betas:
         res = train_single_beta(
@@ -417,8 +471,22 @@ def run_dpo_sweep(
             dry_run=dry_run,
             dry_run_steps=dry_run_steps,
             merge_dpo=merge_dpo,
+            force=force,
         )
         results.append(res)
+
+        # Write & sync sweep_summary.json incrementally after EACH beta finishes
+        partial_summary = {
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "dry_run": dry_run,
+            "sft_model_dir": str(sft_model_dir),
+            "betas": list(cfg.dpo.betas),
+            "dataset_meta": dataset_meta,
+            "runs": results,
+        }
+        with open(summary_path, "w", encoding="utf-8") as f:
+            json.dump(partial_summary, f, indent=2)
+        sync_artifact_path(summary_path, cfg.output_dir, cfg.sync_dir)
 
     summary = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -428,9 +496,9 @@ def run_dpo_sweep(
         "dataset_meta": dataset_meta,
         "runs": results,
     }
-    summary_path = cfg.dpo_dir / "sweep_summary.json"
     with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
+    sync_artifact_path(summary_path, cfg.output_dir, cfg.sync_dir)
 
     print("\n" + "=" * 72)
     print(f"[DPO Sweep Summary] Completed {len(results)} runs -> {summary_path}")
@@ -459,8 +527,10 @@ def main() -> None:
         cfg.dpo.learning_rate = args.lr
     if args.seed is not None:
         cfg.seed = args.seed
-    if args.output_root:
-        cfg.output_root = args.output_root
+    if args.output_dir:
+        cfg.output_root = args.output_dir
+    if args.sync_dir:
+        cfg.sync_root = args.sync_dir
     if args.wandb_project:
         cfg.wandb.project = args.wandb_project
     if args.wandb_entity:
@@ -476,6 +546,7 @@ def main() -> None:
         dry_run_steps=args.dry_run_steps,
         allow_smaller_dpo=args.allow_smaller_dpo,
         merge_dpo=args.merge_dpo,
+        force=args.force,
     )
 
 

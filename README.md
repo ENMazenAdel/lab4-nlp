@@ -27,34 +27,37 @@ wandb login
 ```
 
 ### Step 0 — Fast End-to-End Smoke Test (`--dry-run`)
-Verify SFT masking, all 4 DPO $\beta$ runs, and W&B logging in a few minutes before launching full runs:
+Verify SFT masking, DPO zero-overlap + length audits, all 4 DPO $\beta$ runs, and W&B logging in a few minutes before launching full runs:
 ```bash
-python train_sft.py --dry-run --output-root outputs_dryrun --dry-run-samples 32 --dry-run-steps 4
-python train_dpo.py --dry-run --output-root outputs_dryrun --betas 0.1 0.5 0.8 1.0 --dry-run-samples 32 --dry-run-steps 4
+python train_sft.py --dry-run --output-dir outputs_dryrun --dry-run-samples 32 --dry-run-steps 4 --force
+python train_dpo.py --dry-run --output-dir outputs_dryrun --betas 0.1 0.5 0.8 1.0 --dry-run-samples 32 --dry-run-steps 4 --force
 ```
 
-### Step 1 — Part I: Full QLoRA SFT (`2,500` samples)
+### Step 1 — Part I: Full QLoRA SFT (`2,500` samples, resumable + Drive sync)
 ```bash
-python train_sft.py --output-root outputs
+# Local / Kaggle:
+python train_sft.py --output-dir outputs
+
+# Google Colab with Drive backup after stage completion:
+python train_sft.py --output-dir outputs --sync-dir /content/drive/MyDrive/NLP/lab4-nlp-outputs
 ```
 Key artifacts produced:
 - `outputs/sft/adapter/` — QLoRA adapter weights & tokenizer
 - `outputs/sft/merged/` — 16-bit merged SFT checkpoint used to initialize Part II
+- `outputs/sft/sample_generations.json` — 4 post-SFT Python generation sanity checks
 - `outputs/sft/training_log.json` & `outputs/sft/sft_metadata.json`
 
 ### Step 2 — Part II: Full DPO $\beta$ Sweep (`[0.1, 0.5, 0.8, 1.0]`, `4,500` samples, 3 epochs)
 ```bash
-python train_dpo.py --output-root outputs --betas 0.1 0.5 0.8 1.0
+python train_dpo.py --output-dir outputs --betas 0.1 0.5 0.8 1.0 \
+  --sync-dir /content/drive/MyDrive/NLP/lab4-nlp-outputs
 ```
-> **Colab session-timeout tip:** Each $\beta$ run saves independently to `outputs/dpo/beta_<tag>/adapter/`. You can split the sweep across two sessions:
-> ```bash
-> python train_dpo.py --output-root outputs --betas 0.1 0.5
-> python train_dpo.py --output-root outputs --betas 0.8 1.0
-> ```
+> **Disconnect-safe per-$\beta$ resume:** Each $\beta$ saves `dpo_metadata.json` (`status: "completed"`), `adapter/`, and `training_log.json` immediately and syncs to `--sync-dir` (plus updates `sweep_summary.json` incrementally). Re-running the same command after a disconnect automatically skips completed $\beta$ values and resumes any interrupted $\beta$ from its latest `checkpoints/checkpoint-*` folder. Pass `--force` to overwrite completed runs.
 
 ### Step 3 — Comparative Evaluation & Plot Generation
 ```bash
-python evaluate.py --output-root outputs --betas 0.1 0.5 0.8 1.0
+python evaluate.py --output-dir outputs --betas 0.1 0.5 0.8 1.0 \
+  --sync-dir /content/drive/MyDrive/NLP/lab4-nlp-outputs
 ```
 Outputs generated:
 - `outputs/eval/metrics_summary.json` & `outputs/eval/metrics_summary.csv`
@@ -119,3 +122,26 @@ $$\mathcal{L}_{\text{DPO}}(\pi_\theta; \pi_{\text{ref}}) = -\mathbb{E}_{(x, y_w,
 - **Moderate $\beta$ (`0.5`)**: Balanced regularization — evaluate whether it achieved the strongest Capability–Guarding F1 Pareto point on `beta_tradeoff_curve.png`.
 - **High $\beta$ (`0.8`, `1.0`)**: Strong KL anchoring to the SFT reference policy. Discuss whether $\mathcal{L}_{\text{DPO}}$ saturated earlier / produced smaller policy drift, preserving SFT coding skill more tightly while potentially under-correcting unsafe compliance.
 - **W&B Diagnostics**: Reference your logged W&B curves for $\mathcal{L}_{\text{SFT}}$, $\mathcal{L}_{\text{DPO}}$, `rewards/chosen`, `rewards/rejected`, `rewards/margins`, `rewards/accuracies`, and cosine LR warmup/decay.
+
+---
+
+## 6. Results & Audit Summary
+
+### 6.1 Codebase & Pipeline Audit (Verified)
+- **Persistent Checkpoint & Drive Sync**: Added `--output-dir` (alias `--output-root`) and `--sync-dir` across `train_sft.py`, `train_dpo.py`, and `evaluate.py`. Each stage mirrors completed adapters, logs, metadata, eval reports, and plots to `--sync-dir` immediately after finishing (excluding bulky intermediate `checkpoints/`).
+- **Per-$\beta$ Independent Resume & Skip**: `train_sft.py` and `train_dpo.py` check `status == "completed"` metadata + required artifacts to skip completed runs automatically unless `--force` is set, and resume mid-epoch from `checkpoints/checkpoint-*` via `find_latest_checkpoint()`. `sweep_summary.json` is written and synced incrementally after every $\beta$.
+- **Zero Train/Eval Prompt Overlap & No Silent Truncation**: `data.py` deduplicates `jondurbin/truthy-dpo-v0.1` by `(system, prompt)` before splitting out the unique eval set, tiles only the unique training split to `4,500`, enforces a hard `assert_zero_dpo_prompt_overlap(train_ds, eval_ds)` check, and runs `audit_dpo_token_lengths()` (`max_prompt_length=512`, `max_length=1024`, guaranteeing $\ge 512$ completion tokens on every row).
+- **ChatML Completion-Only `-100` Masking & Implicit Reference DPO**: `data.py` asserts `<|im_start|>assistant` resides inside the `-100` masked prefix and never leaks into active completion labels; `train_sft.py` also verifies live collated dataloader batches before Step 0 and runs 4 post-merge Python sanity generations. `train_dpo.py` initializes from `outputs/sft/merged/` in 4-bit NF4 with `ref_model=None` + `peft_config` and `use_cache=False`.
+
+### 6.2 Preflight Environment Audit (Local Machine)
+- **Local GPU**: `NVIDIA GeForce RTX 2050` (**4,096 MiB / 4 GB VRAM**) — below the 16 GB VRAM hardware requirement for Lab #4.
+- **Local RAM / Python**: `6.9 GiB` total RAM (`2.2 GiB` available), system `Python 3.14.4` with `torch`, `transformers`, `peft`, `trl`, `bitsandbytes`, `datasets`, `accelerate`, and `wandb` not installed, and no `WANDB_API_KEY` / `~/.netrc` present.
+- **Next Execution Step**: Push `lab4-nlp` to GitHub and open `lab4_colab.ipynb` on **Google Colab (T4 16GB)** or **Kaggle (T4/P100 16GB)** to execute the dry-run smoke tests, Part I SFT, Part II $\beta \in \{0.1, 0.5, 0.8, 1.0\}$ sweep, and `evaluate.py`, then record the resulting W&B run links and final metrics below.
+
+### 6.3 `truthy-dpo-v0.1` Tiling & Overfitting Note
+- Because `jondurbin/truthy-dpo-v0.1` contains `1,016` unique rows (~935 unique training rows after holding out ~81 leak-free eval rows), tiling to `4,500` training rows (`~4.81x`) for `3` DPO epochs exposes the policy to `~14.4` passes over each unique preference pair. Monitor `eval/loss`, `eval/rewards/margins`, and `eval/rewards/accuracies` on W&B across epochs to spot overfitting (especially at lower $\beta = 0.1$); `--allow-smaller-dpo` is available if you want an ablation on the unique rows without tiling.
+
+### 6.4 W&B Run Links & Execution Log
+- **Part I SFT (`sft-qwen2-1.5b-qlora`)**: _Pending Colab T4 / Kaggle execution_ (`outputs/sft/sft_metadata.json` records `wandb_run_id` & `wandb_run_url` automatically)
+- **Part II DPO ($\beta = 0.1, 0.5, 0.8, 1.0$)**: _Pending Colab T4 / Kaggle execution_ (`outputs/dpo/sweep_summary.json` records per-$\beta$ `wandb_run_id` & `wandb_run_url` automatically)
+

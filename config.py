@@ -9,11 +9,14 @@ single 16GB VRAM GPU (Google Colab T4 or Kaggle T4/P100).
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import random
+import re
+import shutil
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -164,6 +167,7 @@ class Lab4Config:
     base_model_id: str = "Qwen/Qwen2-1.5B-Instruct"
     seed: int = 42
     output_root: str = "outputs"
+    sync_root: Optional[str] = None
 
     quant: QuantizationConfig = field(default_factory=QuantizationConfig)
     lora: LoraHyperparams = field(default_factory=LoraHyperparams)
@@ -176,6 +180,10 @@ class Lab4Config:
     @property
     def output_dir(self) -> Path:
         return Path(self.output_root)
+
+    @property
+    def sync_dir(self) -> Optional[Path]:
+        return Path(self.sync_root) if self.sync_root else None
 
     @property
     def sft_dir(self) -> Path:
@@ -369,3 +377,84 @@ def get_default_config() -> Lab4Config:
     cfg = Lab4Config()
     cfg.validate(dry_run=False)
     return cfg
+
+
+# ---------------------------------------------------------------------------
+# Persistent Sync & Checkpoint Resume Helpers (Colab / Kaggle Safe)
+# ---------------------------------------------------------------------------
+
+def find_latest_checkpoint(checkpoints_dir: Path) -> Optional[Path]:
+    """Return the highest-step Hugging Face `checkpoint-<step>` directory, if any."""
+    if not checkpoints_dir.exists() or not checkpoints_dir.is_dir():
+        return None
+    numbered: List[Tuple[int, Path]] = []
+    for child in checkpoints_dir.iterdir():
+        if child.is_dir():
+            match = re.match(r"^checkpoint-(\d+)$", child.name)
+            if match:
+                numbered.append((int(match.group(1)), child))
+    if not numbered:
+        return None
+    numbered.sort(key=lambda t: t[0])
+    return numbered[-1][1]
+
+
+def is_stage_completed(
+    meta_path: Path,
+    required_paths: Sequence[Path],
+    dry_run: bool,
+) -> bool:
+    """
+    Return True iff `meta_path` records `status == 'completed'` for the same
+    `dry_run` mode and every required artifact path exists.
+    """
+    if not meta_path.exists():
+        return False
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if meta.get("status") != "completed":
+        return False
+    if bool(meta.get("dry_run", False)) != bool(dry_run):
+        return False
+    return all(p.exists() for p in required_paths)
+
+
+def sync_artifact_path(
+    local_path: Path,
+    output_root: Path,
+    sync_root: Optional[Path],
+    exclude_dirs: Sequence[str] = ("checkpoints",),
+) -> Optional[Path]:
+    """
+    Persistently mirror `local_path` (relative to `output_root`) into `sync_root`
+    (e.g., Google Drive or Kaggle persistent dir) after each training/eval stage.
+
+    Skips heavyweight intermediate `checkpoints/` folders by default to save Drive quota.
+    """
+    if sync_root is None or not local_path.exists():
+        return None
+
+    local_resolved = local_path.resolve()
+    out_resolved = output_root.resolve()
+    sync_resolved = sync_root.resolve()
+    if out_resolved == sync_resolved:
+        return local_path
+
+    try:
+        rel = local_resolved.relative_to(out_resolved)
+    except ValueError:
+        rel = Path(local_path.name)
+
+    dest = sync_resolved / rel
+    if local_path.is_file():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(local_path, dest)
+    else:
+        dest.mkdir(parents=True, exist_ok=True)
+        ignore_fn = shutil.ignore_patterns(*exclude_dirs) if exclude_dirs else None
+        shutil.copytree(local_path, dest, dirs_exist_ok=True, ignore=ignore_fn)
+
+    print(f"[Sync] Mirrored {local_path} -> {dest}")
+    return dest

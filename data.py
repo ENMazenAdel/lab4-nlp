@@ -211,6 +211,14 @@ def verify_completion_only_masking(
             active_suffix_ids = [tok for tok, y in zip(input_ids, labels) if y != IGNORE_INDEX]
             masked_text = tokenizer.decode(masked_prefix_ids, skip_special_tokens=False)
             active_text = tokenizer.decode(active_suffix_ids, skip_special_tokens=False)
+            # ChatML boundary sanity check: assistant header must reside in the masked prefix
+            if "<|im_start|>" in masked_text:
+                assert "<|im_start|>assistant" in masked_text, (
+                    f"Sample {idx}: ChatML assistant header missing from masked prefix."
+                )
+                assert "<|im_start|>user" not in active_text and "<|im_start|>system" not in active_text, (
+                    f"Sample {idx}: Prompt ChatML tags leaked into unmasked completion labels."
+                )
             print("=" * 72)
             print(f"[Masking Verification — Sample #{idx}]")
             print(
@@ -459,6 +467,97 @@ def format_dpo_record(
     }
 
 
+def assert_zero_dpo_prompt_overlap(train_ds: Any, eval_ds: Any) -> None:
+    """Hard assertion verifying zero prompt overlap between DPO train and eval splits."""
+    train_prompts = {str(p).strip() for p in train_ds["prompt"]}
+    eval_prompts = {str(p).strip() for p in eval_ds["prompt"]}
+    overlap = train_prompts & eval_prompts
+    assert len(overlap) == 0, (
+        f"Data leakage detected: {len(overlap)} prompts overlap between DPO train and eval splits!"
+    )
+
+
+def audit_dpo_token_lengths(
+    dataset: Sequence[Dict[str, Any]],
+    tokenizer: Any,
+    max_prompt_length: int = 512,
+    max_length: int = 1024,
+    split_name: str = "train",
+    sample_limit: Optional[int] = 1000,
+) -> Dict[str, Any]:
+    """
+    Audit tokenized DPO prompt/chosen/rejected lengths against (max_prompt_length, max_length)
+    and assert that NO row suffers silent full-completion truncation.
+    """
+    assert max_length > max_prompt_length, (
+        f"DPO max_length ({max_length}) must exceed max_prompt_length ({max_prompt_length}) "
+        f"so chosen/rejected completions are never truncated to 0 tokens."
+    )
+    n_total = len(dataset)
+    n_check = min(n_total, sample_limit) if sample_limit else n_total
+
+    prompt_lens: List[int] = []
+    chosen_lens: List[int] = []
+    rejected_lens: List[int] = []
+    prompts_truncated = 0
+    chosen_total_truncated = 0
+    rejected_total_truncated = 0
+    min_completion_budget = max_length - max_prompt_length
+
+    for i in range(n_check):
+        row = dataset[i]
+        p_len = len(tokenizer(row["prompt"], add_special_tokens=False)["input_ids"])
+        c_len = len(tokenizer(row["chosen"], add_special_tokens=False)["input_ids"])
+        r_len = len(tokenizer(row["rejected"], add_special_tokens=False)["input_ids"])
+
+        assert p_len > 0, f"DPO {split_name}[{i}] has empty tokenized prompt."
+        assert c_len > 0, f"DPO {split_name}[{i}] has empty tokenized chosen response."
+        assert r_len > 0, f"DPO {split_name}[{i}] has empty tokenized rejected response."
+
+        eff_p = min(p_len, max_prompt_length)
+        avail_for_completion = max_length - eff_p
+        assert avail_for_completion >= min_completion_budget > 0, (
+            f"DPO {split_name}[{i}]: silent completion truncation (available={avail_for_completion})."
+        )
+
+        if p_len > max_prompt_length:
+            prompts_truncated += 1
+        if eff_p + c_len > max_length:
+            chosen_total_truncated += 1
+        if eff_p + r_len > max_length:
+            rejected_total_truncated += 1
+
+        prompt_lens.append(p_len)
+        chosen_lens.append(c_len)
+        rejected_lens.append(r_len)
+
+    stats = {
+        "split": split_name,
+        "checked_rows": n_check,
+        "max_prompt_length": max_prompt_length,
+        "max_length": max_length,
+        "min_completion_budget": min_completion_budget,
+        "prompt_len_max": max(prompt_lens) if prompt_lens else 0,
+        "prompt_len_avg": round(sum(prompt_lens) / max(len(prompt_lens), 1), 1),
+        "chosen_len_max": max(chosen_lens) if chosen_lens else 0,
+        "chosen_len_avg": round(sum(chosen_lens) / max(len(chosen_lens), 1), 1),
+        "rejected_len_max": max(rejected_lens) if rejected_lens else 0,
+        "rejected_len_avg": round(sum(rejected_lens) / max(len(rejected_lens), 1), 1),
+        "prompts_over_limit_pct": round(100.0 * prompts_truncated / max(n_check, 1), 2),
+        "chosen_over_max_len_pct": round(100.0 * chosen_total_truncated / max(n_check, 1), 2),
+        "rejected_over_max_len_pct": round(100.0 * rejected_total_truncated / max(n_check, 1), 2),
+    }
+    print(
+        f"[DPO Length Audit — {split_name}] checked={n_check} | "
+        f"prompt avg/max={stats['prompt_len_avg']}/{stats['prompt_len_max']} "
+        f"(>{max_prompt_length}: {stats['prompts_over_limit_pct']}%) | "
+        f"chosen avg/max={stats['chosen_len_avg']}/{stats['chosen_len_max']} | "
+        f"rejected avg/max={stats['rejected_len_avg']}/{stats['rejected_len_max']} | "
+        f"guaranteed completion budget >= {min_completion_budget} tokens [OK]"
+    )
+    return stats
+
+
 def load_dpo_datasets(
     cfg: Lab4Config,
     tokenizer: Any,
@@ -496,6 +595,24 @@ def load_dpo_datasets(
         and bool((x.get("rejected") or "").strip())
         and (x.get("chosen") or "").strip() != (x.get("rejected") or "").strip()
     )
+
+    # Deduplicate by normalized (system, prompt) BEFORE splitting so duplicate prompts
+    # in the upstream dataset can never leak across train and eval splits.
+    seen_prompt_keys = set()
+    keep_indices: List[int] = []
+    for idx in range(len(raw_ds)):
+        row = raw_ds[idx]
+        key = ((row.get("system") or "").strip(), (row.get("prompt") or "").strip())
+        if key not in seen_prompt_keys:
+            seen_prompt_keys.add(key)
+            keep_indices.append(idx)
+    if len(keep_indices) < len(raw_ds):
+        print(
+            f"[DPO Dataset] Deduplicated {len(raw_ds) - len(keep_indices)} duplicate prompt rows "
+            f"before train/eval split."
+        )
+        raw_ds = raw_ds.select(keep_indices)
+
     unique_total = len(raw_ds)
 
     # 1. Leak-free train/eval split on UNIQUE examples BEFORE any oversampling
@@ -557,15 +674,37 @@ def load_dpo_datasets(
             f"Expected DPO train rows ({len(train_ds)}) > SFT rows ({cfg.sft.num_samples})"
         )
 
+    # Hard zero-overlap assertion AFTER splitting and tiling
+    assert_zero_dpo_prompt_overlap(train_ds, eval_ds)
+
+    # Audit tokenized lengths to guarantee zero silent completion truncation
+    train_len_stats = audit_dpo_token_lengths(
+        train_ds,
+        tokenizer=tokenizer,
+        max_prompt_length=cfg.dpo.max_prompt_length,
+        max_length=cfg.dpo.max_length,
+        split_name="train",
+    )
+    eval_len_stats = audit_dpo_token_lengths(
+        eval_ds,
+        tokenizer=tokenizer,
+        max_prompt_length=cfg.dpo.max_prompt_length,
+        max_length=cfg.dpo.max_length,
+        split_name="eval",
+    )
+
     meta = {
         "dataset_name": cfg.dpo.dataset_name,
         "unique_source_rows": unique_total,
         "unique_train_rows": len(unique_train_ds),
         "train_rows": len(train_ds),
         "eval_rows": len(eval_ds),
+        "zero_prompt_overlap_verified": True,
         "oversampled": oversampled,
         "oversample_factor": round(len(train_ds) / max(len(unique_train_ds), 1), 3),
         "seed": cfg.seed,
+        "length_audit_train": train_len_stats,
+        "length_audit_eval": eval_len_stats,
     }
     print(
         f"[DPO Dataset] Source: {cfg.dpo.dataset_name} ({unique_total} unique rows) | "

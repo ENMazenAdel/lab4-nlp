@@ -1,0 +1,21 @@
+# Python & Notebook Caches
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# W&B local logs
+wandb/
+
+# Heavyweight model binaries & intermediate Trainer checkpoints
+# (Keep lightweight eval JSON/CSV/Markdown reports and PNG plots trackable)
+outputs_dryrun/
+outputs/sft/checkpoints/
+outputs/sft/merged/*.safetensors
+outputs/sft/merged/*.bin
+outputs/sft/adapter/*.safetensors
+outputs/sft/adapter/*.bin
+outputs/dpo/*/checkpoints/
+outputs/dpo/*/adapter/*.safetensors
+outputs/dpo/*/adapter/*.bin
+outputs/dpo/*/merged/*.safetensors
+outputs/dpo/*/merged/*.bin

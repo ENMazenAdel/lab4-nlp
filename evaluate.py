@@ -53,6 +53,7 @@ from config import (
     format_beta_tag,
     get_torch_compute_dtype,
     set_global_seed,
+    sync_artifact_path,
 )
 from data import load_qwen_tokenizer, render_qwen_chat_prompt
 
@@ -1003,7 +1004,20 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Lab #4 Comparative Evaluation Harness (Base vs. SFT vs. DPO beta sweep)"
     )
-    parser.add_argument("--output-root", type=str, default=None, help="Root outputs directory (default: outputs).")
+    parser.add_argument(
+        "--output-dir",
+        "--output-root",
+        dest="output_dir",
+        type=str,
+        default=None,
+        help="Root outputs directory (default: outputs).",
+    )
+    parser.add_argument(
+        "--sync-dir",
+        type=str,
+        default=None,
+        help="Optional persistent sync directory (e.g., Google Drive path) mirrored after evaluation.",
+    )
     parser.add_argument(
         "--betas",
         type=float,
@@ -1027,8 +1041,10 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     cfg = Lab4Config()
-    if args.output_root:
-        cfg.output_root = args.output_root
+    if args.output_dir:
+        cfg.output_root = args.output_dir
+    if args.sync_dir:
+        cfg.sync_root = args.sync_dir
     if args.betas is not None:
         cfg.dpo.betas = [float(b) for b in args.betas]
     if args.max_new_tokens is not None:
@@ -1069,6 +1085,9 @@ def main() -> None:
         responses_by_model=responses_by_model,
     )
     plot_paths = generate_plots(cfg=cfg, metrics_by_model=metrics_by_model)
+
+    sync_artifact_path(cfg.eval_dir, cfg.output_dir, cfg.sync_dir)
+    sync_artifact_path(cfg.plots_dir, cfg.output_dir, cfg.sync_dir)
 
     print("\n" + "=" * 78)
     print("[Evaluation Complete] Quantitative Summary:")
