@@ -1,0 +1,18 @@
+# Core Post-Training Stack (Google Colab T4 / Kaggle compatible)
+# Tested against modern Hugging Face TRL (>=0.16, 0.20+) and Transformers (>=4.46)
+torch>=2.3.0
+transformers>=4.46.0
+peft>=0.13.0
+trl>=0.16.0
+bitsandbytes>=0.44.0
+datasets>=3.0.0
+accelerate>=1.0.0
+wandb>=0.18.0
+
+# Evaluation, Reporting & Visualization
+matplotlib>=3.8.0
+pandas>=2.1.0
+tqdm>=4.66.0
+scipy>=1.11.0
+sentencepiece>=0.2.0
+protobuf>=4.25.0
