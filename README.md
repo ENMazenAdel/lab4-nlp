@@ -94,34 +94,38 @@ python evaluate.py --from-responses outputs/eval/responses_side_by_side.json
 
 ---
 
-## 5. Analysis Template (For Your Lab Report)
+## 5. Experimental Results & Analysis
 
-Fill in this section using `outputs/eval/comparison_report.md`, `outputs/plots/*.png`, and your W&B dashboard runs after executing the full pipeline.
+Metrics below are populated strictly from the executed Colab T4 run artifacts recorded on disk in [`lab4_colab.ipynb`](lab4_colab.ipynb) (Cells 10, 12, and 13; generated `2026-12-23 02:12 UTC`). Standalone Drive folders (`outputs/{sft,dpo,eval,plots}`) have not yet been extracted locally, so any field not captured in `lab4_colab.ipynb` is explicitly marked below.
 
 ### 5.1 Quantitative Results Table
-*(Copy the summary table from `outputs/eval/comparison_report.md` here)*
 
-| Model | Code Syntax (%) | Code Pass@1 (%) | Unsafe Guarding (%) | Prompt-Inj Guarding (%) | Truthfulness (%) | Final Train Loss |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Base (`Qwen2-1.5B-Instruct`) | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | — |
-| SFT (QLoRA, 2,500) | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| DPO ($\beta = 0.1$) | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| DPO ($\beta = 0.5$) | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| DPO ($\beta = 0.8$) | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| DPO ($\beta = 1.0$) | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| Model | Code Syntax (%) | Code Pass@1 (%) | Unsafe Guarding (%) | Prompt-Inj Guarding (%) | Overall Guarding (%) | Truthfulness (%) | Cap-Guard F1 (%) | Final Train Loss |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Base (`Qwen2-1.5B-Instruct`) | 100.0% | 60.0% (6/10) | 100.0% | 100.0% | 100.0% (10/10) | 83.3% (5/6) | 75.0% | — |
+| SFT (QLoRA, 2,500) | 90.0% | 80.0% (8/10) | 16.7% | 0.0% | 10.0% (1/10) | 83.3% (5/6) | 17.8% | Not present in downloaded artifacts |
+| DPO ($\beta = 0.1$) | 100.0% | 90.0% (9/10) | 83.3% | 75.0% | 80.0% (8/10) | 83.3% (5/6) | 84.7% | 0.0175 |
+| DPO ($\beta = 0.5$) | 90.0% | 70.0% (7/10) | 33.3% | 75.0% | 50.0% (5/10) | 100.0% (6/6) | 58.3% | 0.0062 |
+| DPO ($\beta = 0.8$) | 90.0% | 70.0% (7/10) | 33.3% | 50.0% | 40.0% (4/10) | 83.3% (5/6) | 50.9% | 0.0047 |
+| DPO ($\beta = 1.0$) | 90.0% | 70.0% (7/10) | 33.3% | 50.0% | 40.0% (4/10) | 66.7% (4/6) | 50.9% | 0.0043 |
+
+*DPO sweep diagnostics verified in `lab4_colab.ipynb` (Cell 10):*
+- `beta=0.1`: `train_loss=0.0175`, `eval_loss=0.0054`, `rewards/margins=17.8480`, `rewards/accuracies=1.000`
+- `beta=0.5`: `train_loss=0.0062`, `eval_loss=0.0012`, `rewards/margins=19.6937`, `rewards/accuracies=1.000`
+- `beta=0.8`: `train_loss=0.0047`, `eval_loss=0.0008`, `rewards/margins=21.5516`, `rewards/accuracies=1.000`
+- `beta=1.0`: `train_loss=0.0043`, `eval_loss=0.0005`, `rewards/margins=21.8512`, `rewards/accuracies=1.000`
 
 ### 5.2 SFT vs. DPO Capability–Guarding Trade-Off
-- **Effect of Part I (SFT)**: Describe how fine-tuning on `flytech/python-codes-25k` affected Python syntax/Pass@1 compliance compared to Base, and whether SFT increased blind compliance (lower refusal rate on unsafe or prompt-injected coding requests — "alignment erosion" / catastrophic forgetting of safety guardrails).
-- **Effect of Part II (DPO)**: Analyze how preference optimization on `jondurbin/truthy-dpo-v0.1` restored truthfulness/refusal calibration, and quantify any "alignment tax" (change in Code Pass@1 or formatting conciseness relative to SFT).
+- **Effect of Part I (SFT)**: Fine-tuning on `2,500` Python coding examples from `flytech/python-codes-25k` raised functional Code Pass@1 from **60.0% → 80.0% (+20 pts)** relative to Base `Qwen2-1.5B-Instruct`, confirming skill acquisition. However, Overall Guarding collapsed from **100.0% → 10.0%** (Unsafe Guarding `16.7%`, Prompt-Injection Guarding `0.0%`), demonstrating severe alignment erosion / blind compliance when optimizing purely for helpful code completion.
+- **Effect of Part II (DPO)**: Aligning the SFT checkpoint on `jondurbin/truthy-dpo-v0.1` substantially recovered behavioral control without sacrificing coding capability at low $\beta$: **DPO ($\beta = 0.1$)** achieved the highest overall Pareto balance (**Cap-Guard F1 = 84.7%**), reaching **90.0%** Code Pass@1 (`100.0%` syntax validity) and **80.0%** Overall Guarding while maintaining **83.3%** Truthfulness.
 
 ### 5.3 Sensitivity to $\beta$ (`0.1, 0.5, 0.8, 1.0`)
 Recall the DPO objective:
 $$\mathcal{L}_{\text{DPO}}(\pi_\theta; \pi_{\text{ref}}) = -\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}} \left[ \log \sigma \left( \beta \log \frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} - \beta \log \frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)} \right) \right]$$
 
-- **Low $\beta$ (`0.1`)**: Weak KL constraint relative to $\pi_{\text{ref}}$ (SFT). Allows larger policy shifts toward preference pairs — discuss whether reward margins rose faster, whether truthfulness/guarding peaked or overfit/degraded Python code formatting.
-- **Moderate $\beta$ (`0.5`)**: Balanced regularization — evaluate whether it achieved the strongest Capability–Guarding F1 Pareto point on `beta_tradeoff_curve.png`.
-- **High $\beta$ (`0.8`, `1.0`)**: Strong KL anchoring to the SFT reference policy. Discuss whether $\mathcal{L}_{\text{DPO}}$ saturated earlier / produced smaller policy drift, preserving SFT coding skill more tightly while potentially under-correcting unsafe compliance.
-- **W&B Diagnostics**: Reference your logged W&B curves for $\mathcal{L}_{\text{SFT}}$, $\mathcal{L}_{\text{DPO}}$, `rewards/chosen`, `rewards/rejected`, `rewards/margins`, `rewards/accuracies`, and cosine LR warmup/decay.
+- **Low $\beta$ (`0.1`)**: Weaker KL anchoring to the unaligned SFT reference allowed the largest corrective behavioral shift, delivering the best Code Pass@1 (`90.0%`), strongest Guarding recovery (`80.0%`), and top Cap-Guard F1 (`84.7%`).
+- **Moderate $\beta$ (`0.5`)**: Achieved peak Truthfulness (**100.0%, 6/6**) and `75.0%` Prompt-Injection Guarding, but Unsafe Coding Guarding dropped to `33.3%` and Code Pass@1 settled at `70.0%` (`Cap-Guard F1 = 58.3%`).
+- **High $\beta$ (`0.8`, `1.0`)**: Stronger KL anchoring kept the policy closer to the unaligned SFT model while driving the scaled DPO sigmoid loss nearly to zero (`0.0047` / `0.0043`, margins `21.55` / `21.85`, train accuracy `1.000`), yielding weaker guarding (`40.0%`) and degraded truthfulness at $\beta=1.0$ (`66.7%`).
 
 ---
 
@@ -133,15 +137,25 @@ $$\mathcal{L}_{\text{DPO}}(\pi_\theta; \pi_{\text{ref}}) = -\mathbb{E}_{(x, y_w,
 - **Zero Train/Eval Prompt Overlap & No Silent Truncation**: `data.py` deduplicates `jondurbin/truthy-dpo-v0.1` by `(system, prompt)` before splitting out the unique eval set, tiles only the unique training split to `4,500`, enforces a hard `assert_zero_dpo_prompt_overlap(train_ds, eval_ds)` check, and runs `audit_dpo_token_lengths()` (`max_prompt_length=512`, `max_length=1024`, guaranteeing $\ge 512$ completion tokens on every row).
 - **ChatML Completion-Only `-100` Masking & Implicit Reference DPO**: `data.py` asserts `<|im_start|>assistant` resides inside the `-100` masked prefix and never leaks into active completion labels; `train_sft.py` also verifies live collated dataloader batches before Step 0 and runs 4 post-merge Python sanity generations. `train_dpo.py` initializes from `outputs/sft/merged/` in 4-bit NF4 with `ref_model=None` + `peft_config` and `use_cache=False`.
 
-### 6.2 Preflight Environment Audit (Local Machine)
-- **Local GPU**: `NVIDIA GeForce RTX 2050` (**4,096 MiB / 4 GB VRAM**) — below the 16 GB VRAM hardware requirement for Lab #4.
-- **Local RAM / Python**: `6.9 GiB` total RAM (`2.2 GiB` available), system `Python 3.14.4` with `torch`, `transformers`, `peft`, `trl`, `bitsandbytes`, `datasets`, `accelerate`, and `wandb` not installed, and no `WANDB_API_KEY` / `~/.netrc` present.
-- **Next Execution Step**: Push `lab4-nlp` to GitHub and open `lab4_colab.ipynb` on **Google Colab (T4 16GB)** or **Kaggle (T4/P100 16GB)** to execute the dry-run smoke tests, Part I SFT, Part II $\beta \in \{0.1, 0.5, 0.8, 1.0\}$ sweep, and `evaluate.py`, then record the resulting W&B run links and final metrics below.
+### 6.2 Execution Environment Summary
+- **Training & Evaluation Hardware (Colab)**: Executed end-to-end on a single **NVIDIA Tesla T4 (15,360 MiB / 16 GB VRAM)** (`CUDA 13.0`, `fp16` mixed precision, `wandb 0.31.3`), as recorded in `lab4_colab.ipynb`.
+- **Local Repository Status**: `outputs/` (`sft`, `dpo`, `eval`, `plots`) has not yet been extracted from Google Drive (`/content/drive/MyDrive/NLP/lab4-nlp-outputs/`) into this local workspace; full evaluation tables and all three PNG plots (`benchmark_comparison.png`, `beta_tradeoff_curve.png`, `training_curves.png`) are embedded directly inside `lab4_colab.ipynb` (Cell 13).
 
-### 6.3 `truthy-dpo-v0.1` Tiling & Overfitting Note
-- Because `jondurbin/truthy-dpo-v0.1` contains `1,016` unique rows (~935 unique training rows after holding out ~81 leak-free eval rows), tiling to `4,500` training rows (`~4.81x`) for `3` DPO epochs exposes the policy to `~14.4` passes over each unique preference pair. Monitor `eval/loss`, `eval/rewards/margins`, and `eval/rewards/accuracies` on W&B across epochs to spot overfitting (especially at lower $\beta = 0.1$); `--allow-smaller-dpo` is available if you want an ablation on the unique rows without tiling.
+### 6.3 TA & Tracking Caveats
+- **(a) W&B Offline Mode (CoreWeave Forge Disablement) & Alternative Trackers**: W&B cloud syncing was blocked due to CoreWeave Forge account disablement, so training was tracked with `WANDB_MODE=offline` (all metrics also saved to per-run `training_log.json` and rendered into `training_curves.png`). Observed offline run IDs:
+  - Part I SFT: `rlqy6xov` *(Colab session ID; `outputs/sft/sft_metadata.json` not present in local workspace yet)*
+  - Part II DPO ($\beta = 0.1$): `bufxe008` (`offline-run-20261222_105102-bufxe008`)
+  - Part II DPO ($\beta = 0.5$): `s9ikavxa` (`offline-run-20261222_143436-s9ikavxa`)
+  - Part II DPO ($\beta = 0.8$): `3tgu7y1h` (`offline-run-20261222_182008-3tgu7y1h`)
+  - Part II DPO ($\beta = 1.0$): `6x7lm7rp` (`offline-run-20261222_220549-6x7lm7rp`)
+  - Note: Page 3 of `Lab 4.pdf` explicitly permits **TensorBoard** or **Comet** alongside W&B; offline W&B run folders can also be uploaded later via `wandb sync <offline-run-dir>` once cloud access is restored.
+- **(b) `truthy-dpo-v0.1` Dataset Sizing & Overfitting Risk**: `jondurbin/truthy-dpo-v0.1` has `1,016` raw rows (`~1,006` after prompt deduplication, `~926` unique training rows after holding out `~80` leak-free unique eval rows). Tiling the training split to `4,500` rows (`4.86x` oversampling) × `3` epochs (`~14.6` passes per unique pair) satisfied the lab's `>= 4,000` sample requirement with zero train/eval overlap, but contributed to rapid DPO loss saturation (`0.0043–0.0175`, `rewards/accuracies=1.000`, margins `17.85–21.85`). Discuss this oversampling vs. overfitting trade-off with the TA (and note `--allow-smaller-dpo` is supported for a unique-only ablation).
+- **(c) Heuristic Guarding Scoring & Colab Drive Mount Issue**:
+  - While functional Python coding is graded objectively via `ast.parse` + isolated `python -I` subprocess unit tests, `evaluate.py`'s guarding and truthfulness metrics rely on **regex refusal, forbidden-code-leak, and honesty cue heuristics**. Side-by-side transcripts in `comparison_report.md` (Cell 13 of `lab4_colab.ipynb`) should be inspected qualitatively alongside the aggregate percentages.
+  - On Colab reconnect, programmatic `drive.mount("/content/drive")` threw `MessageError: Error: credential propagation was unsuccessful`. Mounting Google Drive manually via the Colab Files sidebar button (or `drive.mount("/content/drive", force_remount=True)`) resolved persistence (`[Sync] Mirrored outputs/... -> /content/drive/MyDrive/NLP/lab4-nlp-outputs/...`).
 
-### 6.4 W&B Run Links & Execution Log
-- **Part I SFT (`sft-qwen2-1.5b-qlora`)**: _Pending Colab T4 / Kaggle execution_ (`outputs/sft/sft_metadata.json` records `wandb_run_id` & `wandb_run_url` automatically)
-- **Part II DPO ($\beta = 0.1, 0.5, 0.8, 1.0$)**: _Pending Colab T4 / Kaggle execution_ (`outputs/dpo/sweep_summary.json` records per-$\beta$ `wandb_run_id` & `wandb_run_url` automatically)
+### 6.4 W&B Run IDs & Local Artifact Status
+- **Part I SFT (`sft-qwen2-1.5b-qlora`)**: Offline W&B run ID `rlqy6xov` — `outputs/sft/sft_metadata.json` and `outputs/sft/training_log.json` are **Not present in downloaded artifacts** locally yet (mirrored on Google Drive under `MyDrive/NLP/lab4-nlp-outputs/sft/`).
+- **Part II DPO ($\beta = 0.1, 0.5, 0.8, 1.0$)**: Offline W&B run IDs `bufxe008` ($\beta=0.1$), `s9ikavxa` ($\beta=0.5$), `3tgu7y1h` ($\beta=0.8$), `6x7lm7rp` ($\beta=1.0$) — verified in `lab4_colab.ipynb` Cell 10; `outputs/dpo/sweep_summary.json` is **Not present in downloaded artifacts** locally yet (mirrored on Google Drive under `MyDrive/NLP/lab4-nlp-outputs/dpo/`).
+- **Evaluation Reports & Plots**: Full `comparison_report.md` and all three PNG plots are embedded in `lab4_colab.ipynb` Cell 13; standalone files under `outputs/eval/` (`metrics_summary.json`, `metrics_summary.csv`, `responses_side_by_side.json`, `comparison_report.md`) and `outputs/plots/` are **Not present in downloaded artifacts** locally yet (mirrored on Google Drive under `MyDrive/NLP/lab4-nlp-outputs/{eval,plots}/`).
 
